@@ -128,44 +128,61 @@ jobs:
           UPVER: ${{ steps.ver.outputs.upstream_version }}
         run: |
           set -u
-          git config user.name 'github-actions[bot]'
-          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          # 指向「刚 push 的提交」，不是触发时的 github.sha：产物提交通常已在
+          # 上一步落到 concurrency 分支，tag 和 release 必须跟着它走，否则 API
+          # 兜底路径会把 tag 指到上一次的代码。
+          SHA="$(git rev-parse HEAD)"
+          echo "产物提交: $SHA"
 
-          # 产物已经推到分支（= 油猴能自动更新），tag/release 是附加价值，
-          # 失败不应让整个 run 变红 —— 只警告。
+          # --- tag ---
           if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
             echo "tag $TAG 已存在，跳过创建。"
-          elif git tag -a "$TAG" -m "并发版 $TAG（上游 $UPVER）" 2>&1; then
-            echo "--- git push origin $TAG ---"
-            if ! git push origin "$TAG" 2>&1; then
-              echo "::warning::git push tag 失败，改用 API 创建"
-              git tag -d "$TAG" >/dev/null 2>&1 || true
-              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
-                -f ref="refs/tags/$TAG" \
-                -f sha="${{ github.sha }}" >/dev/null \
-                || echo "::warning::API 创建 tag 也失败：$TAG"
-            fi
+          elif git tag -a "$TAG" -m "并发版 $TAG（上游 $UPVER）" 2>&1 && git push origin "$TAG" 2>&1; then
+            echo "tag $TAG 已推送。"
           else
-            echo "::warning::创建本地 tag 失败：$TAG"
+            echo "::warning::git push tag 失败，改用 API 创建"
+            git tag -d "$TAG" >/dev/null 2>&1 || true
+            if gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                 -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null; then
+              echo "API 创建 tag $TAG -> $SHA"
+            else
+              echo "::warning::API 创建 tag 也失败：$TAG"
+            fi
           fi
 
-          cat > /tmp/notes.md <<'EOF'
-          自动构建：同步上游 dev。
+          # --- release notes（用 printf 而不是缩进的 heredoc，避免每行都带上 YAML 缩进）---
+          {
+            printf '自动构建：同步上游 dev。\n\n'
+            printf 'UC 网盘填 384，夸克网盘填 1024。留空则用 aria2 全局配置（行为与上游一致）。\n\n'
+            printf '安装（油猴直接打开，纯 ASCII 文件名）：\n\n'
+            printf 'https://raw.githubusercontent.com/27-exe/LinkSwift/concurrency/linkswift.user.js\n\n'
+            printf '许可 AGPL-3.0-or-later，原作者 Hmjz100、油小猴。\n'
+          } > /tmp/linkswift-notes.md
 
-          UC 网盘填 384，夸克网盘填 1024。留空则用 aria2 全局配置（行为与上游一致）。
-
-          安装（油猴直接打开，纯 ASCII 文件名）：
-
-          https://raw.githubusercontent.com/27-exe/LinkSwift/concurrency/linkswift.user.js
-
-          许可 AGPL-3.0-or-later，原作者 Hmjz100、油小猴。
-          EOF
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release $TAG 已存在，跳过创建。"
-          elif ! gh release create "$TAG" linkswift.user.js \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "LinkSwift 并发版 $TAG" \
-              --notes-file /tmp/notes.md 2>&1; then
-            echo "::warning::创建 release 失败：$TAG（产物已推分支，不影响使用）"
+            exit 0
           fi
-          echo "tag/release 阶段结束"
+
+          # 产物已经进了 concurrency 分支，安装端不受影响；但「构建成功、release
+          # 没发出去」如果只打 warning，run 仍然是绿的，监控就看不到这次缺失。
+          # 因此重试 3 次并回读验证，仍失败就让 run 变红。
+          attempt=1
+          while [ "$attempt" -le 3 ]; do
+            if gh release create "$TAG" linkswift.user.js \
+                 --repo "$GITHUB_REPOSITORY" \
+                 --title "LinkSwift 并发版 $TAG" \
+                 --notes-file /tmp/linkswift-notes.md 2>&1; then
+              break
+            fi
+            echo "::warning::创建 release 失败（第 ${attempt} 次）：$TAG"
+            attempt=$((attempt + 1))
+            [ "$attempt" -le 3 ] && sleep $((attempt * 5))
+          done
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG 已发布。"
+          else
+            echo "::error::release $TAG 未创建成功：产物已推 concurrency 分支，安装不受影响，但发布目标未达成。"
+            exit 1
+          fi
